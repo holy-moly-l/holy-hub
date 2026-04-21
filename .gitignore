@@ -1,0 +1,10 @@
+.env
+assistant_settings.json
+__pycache__/
+.venv/
+models/
+tools/cloudflared.exe
+tools/*.download
+tools/android-sdk/
+tools/gradle-*/
+tools/*.zip
