@@ -41,8 +41,9 @@ class PcLoadStatus:
 ALLOWED_PROCESS_KEYWORDS = (
     "holy hub",
     "run_assistant",
-    "gui.py",
-    "project\\gui.py",
+    "run_electron",
+    "start_holyhub_electron",
+    "app_electron",
     "steelseries",
     "steelseriesgg",
     "discord",

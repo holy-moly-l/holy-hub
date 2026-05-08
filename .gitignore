@@ -1,10 +1,57 @@
+# Secrets and local settings
 .env
+.env.*
+!.env.example
 assistant_settings.json
+music_favorites.json
+tmp_sensor_dump.json
+mobile_android/HolyHubRemote/local.properties
+
+# Python
 __pycache__/
+*.py[cod]
+*.pyo
+*.pyd
 .venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+*.log
+
+# Node / Electron
+app_electron/node_modules/
+app_electron/dist/
+app_electron/dist-electron/
+app_electron/test-results/
+app_electron/playwright-report/
+app_electron/coverage/
+app_electron/.vite/
+
+# Android / Gradle
+mobile_android/HolyHubRemote/.gradle/
+mobile_android/HolyHubRemote/build/
+mobile_android/HolyHubRemote/app/build/
+*.apk
+*.aab
+
+# Local tools, models, and heavy downloads
 models/
 tools/cloudflared.exe
 tools/*.download
+tools/*.zip
+tools/downloads/
 tools/android-sdk/
 tools/gradle-*/
-tools/*.zip
+tools/piper/
+tools/silero-models/
+
+# Local captures and previews
+phone-screen*.png
+*.tmp
+*.bak
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

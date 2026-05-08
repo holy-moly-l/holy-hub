@@ -48,6 +48,9 @@ YOUTUBE_SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 YOUTUBE_VIDEO_URL = "https://www.youtube.com/watch"
 YOUTUBE_RESULTS_URL = "https://www.youtube.com/results"
 YOUTUBE_API_KEY_ENV = "YOUTUBE_API_KEY"
+SOUNDCLOUD_API_URL = "https://api.soundcloud.com"
+SOUNDCLOUD_TOKEN_ENV = "SOUNDCLOUD_OAUTH_TOKEN"
+SOUNDCLOUD_ACCESS_TOKEN_ENV = "SOUNDCLOUD_ACCESS_TOKEN"
 ARCHIVE_AUDIO_FORMAT_HINTS = (
     "vbr mp3",
     "mp3",
@@ -100,6 +103,10 @@ SEARCH_SOURCE_DEFINITIONS = {
         "label": "YouTube",
         "media_type": "youtube",
     },
+    "soundcloud": {
+        "label": "SoundCloud",
+        "media_type": "soundcloud",
+    },
 }
 SEARCH_SOURCE_LABELS = {key: str(config["label"]) for key, config in SEARCH_SOURCE_DEFINITIONS.items()}
 
@@ -135,16 +142,17 @@ def audio_cache_dir() -> str:
     return path
 
 
-def cached_wave_path(path: str) -> str:
+def cached_wave_path(path: str, sample_rate: int = 44100) -> str:
     absolute_path = os.path.abspath(path)
+    sample_rate = max(8000, int(sample_rate or 44100))
     try:
         stat = os.stat(absolute_path)
-        fingerprint = f"{absolute_path}|{stat.st_size}|{stat.st_mtime_ns}"
+        fingerprint = f"{absolute_path}|{stat.st_size}|{stat.st_mtime_ns}|wav-v2|{sample_rate}"
     except OSError:
-        fingerprint = absolute_path
+        fingerprint = f"{absolute_path}|wav-v2|{sample_rate}"
     digest = hashlib.sha1(fingerprint.encode("utf-8", errors="ignore")).hexdigest()[:12]
     name = safe_filename(track_title(path))[:80]
-    return os.path.join(audio_cache_dir(), f"{name}-{digest}.wav")
+    return os.path.join(audio_cache_dir(), f"{name}-{digest}-{sample_rate}.wav")
 
 
 def cached_levels_path(path: str) -> str:
@@ -179,8 +187,9 @@ def ffmpeg_executable() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-def transcode_audio_for_mci(path: str) -> str:
-    target_path = cached_wave_path(path)
+def transcode_audio_for_mci(path: str, sample_rate: int = 44100) -> str:
+    sample_rate = max(8000, int(sample_rate or 44100))
+    target_path = cached_wave_path(path, sample_rate)
     if os.path.isfile(target_path) and os.path.getsize(target_path) > 44:
         return target_path
 
@@ -196,7 +205,7 @@ def transcode_audio_for_mci(path: str) -> str:
         "-acodec",
         "pcm_s16le",
         "-ar",
-        "44100",
+        str(sample_rate),
         "-ac",
         "2",
         target_path,
@@ -214,6 +223,17 @@ def transcode_audio_for_mci(path: str) -> str:
         message = (completed.stderr or completed.stdout or "ffmpeg не смог преобразовать файл.").strip()
         raise RuntimeError(message)
     return target_path
+
+
+def output_device_sample_rate(device_id: int | None) -> int:
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+
+        device = sd.query_devices(device_id, "output") if device_id is not None else sd.query_devices(kind="output")
+        sample_rate = int(float(device.get("default_samplerate", 44100)))
+    except Exception:
+        sample_rate = 44100
+    return sample_rate if sample_rate > 0 else 44100
 
 
 def audio_duration_ms(path: str) -> int:
@@ -371,6 +391,40 @@ def http_json(url: str, timeout: int = 20) -> dict:
         return json.loads(response.read().decode("utf-8", errors="replace"))
 
 
+def soundcloud_oauth_token() -> str:
+    token = (os.getenv(SOUNDCLOUD_TOKEN_ENV) or os.getenv(SOUNDCLOUD_ACCESS_TOKEN_ENV) or "").strip()
+    if token:
+        return token
+    settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assistant_settings.json")
+    try:
+        with open(settings_path, "r", encoding="utf-8") as settings_file:
+            settings = json.load(settings_file)
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(settings, dict):
+        return ""
+    return str(settings.get("soundcloud_oauth_token") or settings.get("soundcloud_access_token") or "").strip()
+
+
+def soundcloud_auth_headers() -> dict[str, str]:
+    token = soundcloud_oauth_token()
+    if not token:
+        raise RuntimeError(
+            f"SoundCloud search needs an OAuth token in {SOUNDCLOUD_TOKEN_ENV} or {SOUNDCLOUD_ACCESS_TOKEN_ENV}."
+        )
+    return {
+        "Accept": "application/json; charset=utf-8",
+        "Authorization": f"OAuth {token}",
+        "User-Agent": "HolyHub/1.0",
+    }
+
+
+def soundcloud_http_json(url: str, timeout: int = 20) -> dict | list:
+    req = request.Request(url, headers=soundcloud_auth_headers())
+    with request.urlopen(req, timeout=timeout) as response:  # noqa: S310
+        return json.loads(response.read().decode("utf-8", errors="replace"))
+
+
 def youtube_search_page_url(query: str) -> str:
     return f"{YOUTUBE_RESULTS_URL}?{parse.urlencode({'search_query': query.strip()})}"
 
@@ -429,6 +483,74 @@ def search_youtube_videos(query: str, rows: int = 10) -> list[OnlineMusicResult]
                 media_type="youtube",
             )
         )
+    return results
+
+
+def soundcloud_search_url(query: str, rows: int = 10) -> str:
+    params = {
+        "q": query.strip(),
+        "access": "playable",
+        "limit": str(max(1, min(50, rows))),
+        "linked_partitioning": "false",
+    }
+    return f"{SOUNDCLOUD_API_URL}/tracks?{parse.urlencode(params)}"
+
+
+def soundcloud_user_name(track: dict) -> str:
+    user = track.get("user")
+    if isinstance(user, dict):
+        return html.unescape(str(user.get("username") or user.get("permalink") or "").strip())
+    return ""
+
+
+def soundcloud_file_name(track: dict, title: str) -> str:
+    raw_format = str(track.get("original_format") or "").strip().lower()
+    extension = f".{raw_format}" if raw_format and f".{raw_format}" in SUPPORTED_AUDIO_EXTENSIONS else ".mp3"
+    return f"{safe_filename(title)}{extension}"
+
+
+def search_soundcloud_downloadable_tracks(query: str, rows: int = 10) -> list[OnlineMusicResult]:
+    cleaned = query.strip()
+    if not cleaned:
+        return []
+
+    data = soundcloud_http_json(soundcloud_search_url(cleaned, rows=max(rows * 3, rows)))
+    if isinstance(data, dict):
+        items = data.get("collection", [])
+    else:
+        items = data
+    if not isinstance(items, list):
+        return []
+
+    results: list[OnlineMusicResult] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("downloadable") is not True:
+            continue
+        download_url = str(item.get("download_url") or "").strip()
+        if not download_url:
+            continue
+        track_id = str(item.get("id") or "").strip()
+        title = html.unescape(str(item.get("title") or track_id or "SoundCloud track").strip())
+        creator = soundcloud_user_name(item)
+        details_url = str(item.get("permalink_url") or "").strip()
+        license_url = str(item.get("license") or "")
+        results.append(
+            OnlineMusicResult(
+                title=title,
+                creator=creator,
+                identifier=track_id or details_url,
+                file_name=soundcloud_file_name(item, title),
+                download_url=download_url,
+                details_url=details_url,
+                license_url=license_url,
+                source="SoundCloud",
+                media_type="soundcloud",
+            )
+        )
+        if len(results) >= rows:
+            break
     return results
 
 
@@ -499,6 +621,8 @@ def search_online_music(query: str, rows: int = 20, source: str = "archive_audio
         return []
     if source == "youtube":
         return search_youtube_videos(cleaned, rows=min(rows, 10))
+    if source == "soundcloud":
+        return search_soundcloud_downloadable_tracks(cleaned, rows=min(rows, 10))
 
     config = archive_source_config(source)
     data = http_json(archive_query_url(cleaned, rows=rows, source=source))
@@ -555,6 +679,27 @@ def download_online_music(result: OnlineMusicResult, destination_dir: str) -> st
         counter += 1
 
     with request.urlopen(result.download_url, timeout=60) as response:  # noqa: S310
+        with open(target_path, "wb") as output_file:
+            while True:
+                chunk = response.read(1024 * 128)
+                if not chunk:
+                    break
+                output_file.write(chunk)
+    return target_path
+
+
+def download_soundcloud_music(result: OnlineMusicResult, destination_dir: str) -> str:
+    os.makedirs(destination_dir, exist_ok=True)
+    extension = os.path.splitext(result.file_name)[1] or ".mp3"
+    base_name = safe_filename(f"{result.creator} - {result.title}" if result.creator else result.title)
+    target_path = os.path.join(destination_dir, f"{base_name}{extension}")
+    counter = 2
+    while os.path.exists(target_path):
+        target_path = os.path.join(destination_dir, f"{base_name} ({counter}){extension}")
+        counter += 1
+
+    req = request.Request(result.download_url, headers=soundcloud_auth_headers())
+    with request.urlopen(req, timeout=60) as response:  # noqa: S310
         with open(target_path, "wb") as output_file:
             while True:
                 chunk = response.read(1024 * 128)
@@ -758,7 +903,7 @@ class MciMusicPlayer:
                 self.is_open = False
 
         try:
-            converted_path = transcode_audio_for_mci(path)
+            converted_path = transcode_audio_for_mci(path, output_device_sample_rate(self.output_device_id))
             self.raw_player = RawWaveAudioPlayer(self.output_device_id)
             self.raw_player.open(converted_path)
         except Exception as converted_error:

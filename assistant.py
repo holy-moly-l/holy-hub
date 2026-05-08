@@ -1,13 +1,17 @@
-﻿import datetime as dt
+﻿import asyncio
+import datetime as dt
 import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import webbrowser
+import winsound
 from urllib import error, request
 
 import pyttsx3
@@ -27,6 +31,14 @@ WAKE_WORD_ALIASES = (
     "пятницей",
     "петница",
     "петницу",
+    "пятниса",
+    "петниса",
+    "пясница",
+    "песница",
+    "пятнича",
+    "петнича",
+    "пятлица",
+    "петлица",
 )
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 OPENAI_MODEL_ENV = "OPENAI_MODEL"
@@ -40,6 +52,13 @@ DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "llama3.2:3b"
 DEFAULT_TTS_RATE = 150
 DEFAULT_TTS_VOLUME = 0.92
+SPECIAL_TTS_OPTIONS = (
+    ("Edge TTS - Svetlana Neural", "edge-tts:ru-RU-SvetlanaNeural"),
+    ("Edge TTS - Dmitry Neural", "edge-tts:ru-RU-DmitryNeural"),
+    ("Silero TTS - baya", "silero:baya"),
+    ("Silero TTS - xenia", "silero:xenia"),
+    ("Piper - русский голос", "piper:ru"),
+)
 AI_PROVIDERS = ("openai", "ollama")
 MAX_SHELL_OUTPUT_CHARS = 1200
 MAX_FILE_READ_BYTES = 120_000
@@ -358,9 +377,16 @@ def write_settings(data: dict) -> None:
 
 
 class VoiceAssistant:
+    _piper_voice_cache: dict[str, object] = {}
+    _silero_model_cache: dict[str, object] = {}
+
     def __init__(self, on_say=None) -> None:
         self.on_say = on_say
         self.tts = pyttsx3.init()
+        self.tts_voice_id = ""
+        self.tts_rate = DEFAULT_TTS_RATE
+        self.tts_volume = DEFAULT_TTS_VOLUME
+        self.mute_tts = False
         self._tts_queue: queue.Queue[str] = queue.Queue()
         self._tts_thread = threading.Thread(target=self._tts_worker, daemon=True)
         self.configure_tts()
@@ -377,9 +403,12 @@ class VoiceAssistant:
                 self.tts.setProperty("voice", voice_id)
             except Exception:
                 pass
+        self.tts_voice_id = voice_id
 
-        self.tts.setProperty("rate", self.clamp_int(settings.get("tts_rate", DEFAULT_TTS_RATE), 120, 190))
-        self.tts.setProperty("volume", self.clamp_float(settings.get("tts_volume", DEFAULT_TTS_VOLUME), 0.2, 1.0))
+        self.tts_rate = self.clamp_int(settings.get("tts_rate", DEFAULT_TTS_RATE), 120, 190)
+        self.tts_volume = self.clamp_float(settings.get("tts_volume", DEFAULT_TTS_VOLUME), 0.2, 1.0)
+        self.tts.setProperty("rate", self.tts_rate)
+        self.tts.setProperty("volume", self.tts_volume)
 
     def default_voice_id(self) -> str:
         for voice in self.tts.getProperty("voices"):
@@ -406,12 +435,12 @@ class VoiceAssistant:
         return max(minimum, min(maximum, number))
 
     def get_voice_options(self) -> list[tuple[str, str]]:
-        options: list[tuple[str, str]] = []
+        options: list[tuple[str, str]] = list(SPECIAL_TTS_OPTIONS)
         for index, voice in enumerate(self.tts.getProperty("voices")):
             name = str(getattr(voice, "name", f"Голос {index + 1}"))
             voice_id = str(getattr(voice, "id", ""))
             if voice_id:
-                options.append((name, voice_id))
+                options.append((f"System - {name}", voice_id))
         return options
 
     def get_tts_settings(self) -> dict:
@@ -428,8 +457,11 @@ class VoiceAssistant:
                 self.tts.setProperty("voice", voice_id)
             except Exception:
                 pass
+        self.tts_voice_id = voice_id
         safe_rate = self.clamp_int(rate, 120, 190)
         safe_volume = self.clamp_float(volume, 0.2, 1.0)
+        self.tts_rate = safe_rate
+        self.tts_volume = safe_volume
         self.tts.setProperty("rate", safe_rate)
         self.tts.setProperty("volume", safe_volume)
         if persist:
@@ -443,16 +475,205 @@ class VoiceAssistant:
         print(f"[Ассистент] {text}")
         if self.on_say:
             self.on_say(text)
-        self._tts_queue.put(text)
+        if not self.mute_tts:
+            self._tts_queue.put(text)
 
     def _tts_worker(self) -> None:
         while True:
             text = self._tts_queue.get()
             try:
-                self.tts.say(text)
-                self.tts.runAndWait()
+                if not self.speak_special_tts(text):
+                    self.tts.say(text)
+                    self.tts.runAndWait()
             except Exception:
                 pass
+
+    def speak_special_tts(self, text: str) -> bool:
+        voice_id = str(getattr(self, "tts_voice_id", "") or "")
+        if voice_id.startswith("edge-tts:"):
+            return self.speak_edge_tts(text, voice_id.split(":", 1)[1])
+        if voice_id.startswith("piper:"):
+            return self.speak_piper_tts(text)
+        if voice_id.startswith("silero:"):
+            return self.speak_silero_tts(text, voice_id.split(":", 1)[1] or "baya")
+        return False
+
+    def special_tts_speed_factor(self) -> float:
+        configured_rate = float(getattr(self, "tts_rate", DEFAULT_TTS_RATE) or DEFAULT_TTS_RATE)
+        factor = (configured_rate / float(DEFAULT_TTS_RATE)) * 1.08
+        return max(0.92, min(1.38, factor))
+
+    def special_tts_volume_percent(self) -> str:
+        configured_volume = float(getattr(self, "tts_volume", DEFAULT_TTS_VOLUME) or DEFAULT_TTS_VOLUME)
+        delta = int(round((configured_volume - 1.0) * 100))
+        return f"{delta:+d}%"
+
+    def edge_tts_rate_percent(self) -> str:
+        delta = int(round((self.special_tts_speed_factor() - 1.0) * 100))
+        return f"{delta:+d}%"
+
+    def retime_wav_file(self, path: str, speed_factor: float) -> str:
+        if abs(speed_factor - 1.0) < 0.04:
+            return path
+        temp_path = ""
+        try:
+            import wave
+
+            with wave.open(path, "rb") as source:
+                params = source.getparams()
+                frames = source.readframes(params.nframes)
+
+            new_rate = max(8000, min(96000, int(params.framerate * speed_factor)))
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_file:
+                temp_path = temp_file.name
+            with wave.open(temp_path, "wb") as destination:
+                destination.setnchannels(params.nchannels)
+                destination.setsampwidth(params.sampwidth)
+                destination.setframerate(new_rate)
+                destination.writeframes(frames)
+            return temp_path
+        except Exception:
+            if temp_path:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            return path
+
+    def play_wav_file(self, path: str, speed_factor: float = 1.0) -> bool:
+        playback_path = self.retime_wav_file(path, speed_factor)
+        try:
+            winsound.PlaySound(playback_path, winsound.SND_FILENAME)
+            return True
+        except Exception:
+            return False
+        finally:
+            if playback_path != path:
+                try:
+                    os.remove(playback_path)
+                except OSError:
+                    pass
+
+    def speak_edge_tts(self, text: str, voice: str) -> bool:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as media:
+            media_path = media.name
+        try:
+            import edge_tts  # type: ignore[import-not-found]
+
+            async def synthesize() -> None:
+                communicate = edge_tts.Communicate(
+                    text=text,
+                    voice=voice,
+                    rate=self.edge_tts_rate_percent(),
+                    volume=self.special_tts_volume_percent(),
+                )
+                await communicate.save(media_path)
+
+            asyncio.run(synthesize())
+            if not os.path.isfile(media_path) or os.path.getsize(media_path) <= 44:
+                return False
+            return self.play_wav_file(media_path)
+        except Exception:
+            return False
+        finally:
+            try:
+                os.remove(media_path)
+            except OSError:
+                pass
+
+    def find_piper_model(self) -> str:
+        roots = [
+            os.path.join(os.path.dirname(__file__), "models", "piper"),
+            os.path.join(os.path.dirname(__file__), "tools", "piper"),
+        ]
+        for root in roots:
+            if not os.path.isdir(root):
+                continue
+            for current_root, _dirs, files in os.walk(root):
+                for name in files:
+                    if name.lower().endswith(".onnx"):
+                        return os.path.join(current_root, name)
+        return ""
+
+    def speak_piper_tts(self, text: str) -> bool:
+        model_path = self.find_piper_model()
+        if not model_path:
+            return False
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as media:
+            media_path = media.name
+        try:
+            import wave
+            from piper.config import SynthesisConfig  # type: ignore[import-not-found]
+            from piper import PiperVoice  # type: ignore[import-not-found]
+
+            voice = self._piper_voice_cache.get(model_path)
+            if voice is None:
+                voice = PiperVoice.load(model_path)
+                self._piper_voice_cache[model_path] = voice
+            speed_factor = self.special_tts_speed_factor()
+            synth_config = SynthesisConfig(
+                length_scale=max(0.72, min(1.1, 1.0 / speed_factor)),
+                volume=self.tts_volume,
+            )
+            with wave.open(media_path, "wb") as wav_file:
+                voice.synthesize_wav(text, wav_file, syn_config=synth_config)
+
+            if not os.path.isfile(media_path) or os.path.getsize(media_path) <= 44:
+                return False
+            return self.play_wav_file(media_path)
+        except Exception:
+            return False
+        finally:
+            try:
+                os.remove(media_path)
+            except OSError:
+                pass
+
+    def speak_silero_tts(self, text: str, speaker: str) -> bool:
+        try:
+            import torch  # type: ignore[import-not-found]
+        except Exception:
+            return False
+        silero_repo = self.find_silero_repo()
+        if not silero_repo:
+            return False
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as media:
+            media_path = media.name
+        try:
+            device = torch.device("cpu")
+            model = self._silero_model_cache.get(silero_repo)
+            if model is None:
+                model, _example_text = torch.hub.load(
+                    repo_or_dir=silero_repo,
+                    model="silero_tts",
+                    language="ru",
+                    speaker="v4_ru",
+                    source="local",
+                    trust_repo=True,
+                )
+                self._silero_model_cache[silero_repo] = model
+            model.to(device)
+            model.save_wav(text=text, speaker=speaker, sample_rate=48000, audio_path=media_path)
+            if not os.path.isfile(media_path) or os.path.getsize(media_path) <= 44:
+                return False
+            return self.play_wav_file(media_path, speed_factor=self.special_tts_speed_factor())
+        except Exception:
+            return False
+        finally:
+            try:
+                os.remove(media_path)
+            except OSError:
+                pass
+
+    def find_silero_repo(self) -> str:
+        roots = [
+            os.path.join(os.path.dirname(__file__), "models", "silero-models"),
+            os.path.join(os.path.dirname(__file__), "tools", "silero-models"),
+        ]
+        for root in roots:
+            if os.path.isdir(root):
+                return root
+        return ""
 
 
 class AIAgent:
@@ -692,8 +913,144 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text.lower()).strip()
 
 
+SPEECH_COMMAND_REPLACEMENTS = (
+    ("ви пи эн", "впн"),
+    ("ви пиен", "впн"),
+    ("випи эн", "впн"),
+    ("випиэн", "впн"),
+    ("вепеэн", "впн"),
+    ("в п н", "впн"),
+    ("на калонки", "на колонки"),
+    ("на калонке", "на колонке"),
+    ("через калонки", "через колонки"),
+    ("звук на калонки", "звук на колонки"),
+    ("калонки", "колонки"),
+    ("калонке", "колонке"),
+    ("калонку", "колонку"),
+    ("наусники", "наушники"),
+    ("наусниках", "наушниках"),
+    ("наусник", "наушник"),
+    ("наушнек", "наушник"),
+    ("гарнетур", "гарнитур"),
+    ("мусыку", "музыку"),
+    ("мусыка", "музыка"),
+    ("мусику", "музыку"),
+    ("мусика", "музыка"),
+    ("музику", "музыку"),
+    ("музика", "музыка"),
+    ("гломкость", "громкость"),
+    ("громкось", "громкость"),
+    ("громкасть", "громкость"),
+    ("гломче", "громче"),
+    ("громси", "громче"),
+    ("погломче", "погромче"),
+    ("погромси", "погромче"),
+    ("прибавь гломкость", "прибавь громкость"),
+    ("дабавь громкость", "добавь громкость"),
+    ("дабавь звук", "добавь звук"),
+    ("убафь громкость", "убавь громкость"),
+    ("убавь гломкость", "убавь громкость"),
+    ("уменши громкость", "уменьши громкость"),
+    ("увелись громкость", "увеличь громкость"),
+    ("тисе", "тише"),
+    ("тишеь", "тише"),
+    ("патише", "потише"),
+    ("потисе", "потише"),
+    ("зделай тише", "сделай тише"),
+    ("сделай тисе", "сделай тише"),
+    ("лубим", "любим"),
+    ("лубимые", "любимые"),
+    ("любимие", "любимые"),
+    ("изблан", "избран"),
+    ("исбран", "избран"),
+    ("лаик", "лайк"),
+    ("лаикни", "лайкни"),
+    ("лайг", "лайк"),
+    ("нлавится", "нравится"),
+    ("нлавитса", "нравится"),
+    ("тлек", "трек"),
+    ("тлека", "трека"),
+    ("тлеки", "треки"),
+    ("следусая", "следующая"),
+    ("следушая", "следующая"),
+    ("следущая", "следующая"),
+    ("слядующая", "следующая"),
+    ("следущий", "следующий"),
+    ("следусий", "следующий"),
+    ("следуший", "следующий"),
+    ("следущии", "следующий"),
+    ("назат", "назад"),
+    ("плошлая", "прошлая"),
+    ("плошлый", "прошлый"),
+    ("пауза", "пауза"),
+    ("пауса", "пауза"),
+    ("поставь паусу", "поставь паузу"),
+    ("продольжи", "продолжи"),
+    ("продлжи", "продолжи"),
+    ("вклюси", "включи"),
+    ("вклющи", "включи"),
+    ("включы", "включи"),
+    ("выклюси", "выключи"),
+    ("выклющи", "выключи"),
+    ("выключы", "выключи"),
+    ("запусти", "запусти"),
+    ("запуски", "запусти"),
+    ("влуби", "вруби"),
+    ("влубы", "вруби"),
+    ("вылуби", "выруби"),
+    ("вырубы", "выруби"),
+    ("плофиль", "профиль"),
+    ("плофил", "профиль"),
+    ("профил", "профиль"),
+    ("лежим", "режим"),
+    ("лезим", "режим"),
+    ("режым", "режим"),
+    ("лабочий", "рабочий"),
+    ("лабочии", "рабочий"),
+    ("лабочий профиль", "рабочий профиль"),
+    ("лаботы", "работы"),
+    ("лабота", "работа"),
+    ("лаботу", "работу"),
+    ("игла", "игра"),
+    ("иглы", "игры"),
+    ("иглу", "игру"),
+    ("игловой", "игровой"),
+    ("заплет", "запрет"),
+    ("сапрет", "запрет"),
+    ("заплед", "запрет"),
+    ("активилуй", "активируй"),
+    ("деактивилуй", "деактивируй"),
+    ("атключи", "отключи"),
+    ("отклюси", "отключи"),
+    ("удали", "удали"),
+    ("убели", "убери"),
+    ("кателый час", "который час"),
+    ("каторый час", "который час"),
+    ("сколько влемени", "сколько времени"),
+    ("влемя", "время"),
+    ("блаузер", "браузер"),
+    ("блаузэр", "браузер"),
+    ("ютуп", "ютуб"),
+    ("ютюб", "ютуб"),
+    ("гугаль", "гугл"),
+    ("гугол", "гугл"),
+    ("блакнот", "блокнот"),
+    ("найди", "найди"),
+    ("поищи", "поищи"),
+    ("загугли", "загугли"),
+)
+
+
+def normalize_speech_command(text: str) -> str:
+    normalized = normalize(text).replace("ё", "е")
+    padded = f" {normalized} "
+    for source, target in SPEECH_COMMAND_REPLACEMENTS:
+        padded = padded.replace(f" {source} ", f" {target} ")
+    return normalize(padded)
+
+
 def find_wake_word(text: str) -> str:
-    normalized = normalize(text)
+    normalized = normalize_speech_command(text)
     for alias in sorted(WAKE_WORD_ALIASES, key=len, reverse=True):
         if alias in normalized:
             return alias
@@ -705,11 +1062,11 @@ def contains_wake_word(text: str) -> bool:
 
 
 def extract_command_from_wake_phrase(text: str) -> str:
-    normalized = normalize(text)
+    normalized = normalize_speech_command(text)
     wake_word = find_wake_word(normalized)
     if not wake_word:
         return ""
-    return normalize(normalized.split(wake_word, 1)[1])
+    return normalize_speech_command(normalized.split(wake_word, 1)[1])
 
 
 def extract_shell_command(text: str) -> str:
@@ -1356,42 +1713,81 @@ def handle_file_command(text: str) -> str | None:
     return None
 
 
+def assistant_capabilities_summary() -> str:
+    return (
+        "Я умею включать и останавливать музыку, переключать треки, "
+        "делать тише, громче и ставить громкость по числу. "
+        "Ещё могу переключать наушники и колонки, включать рабочий или игровой режим, "
+        "включать и выключать впн и запрет, открывать телеграм, дискорд, сайты и приложения, "
+        "управлять лампочками SmartLife, менять цвет и яркость света, "
+        "искать в интернете, читать файлы и отвечать на обычные вопросы."
+    )
+
+
 def handle_command(command: str, assistant: VoiceAssistant) -> bool:
-    text = normalize(command)
+    text = normalize_speech_command(command)
 
     if not text:
         return True
 
-    if any(exit_word in text for exit_word in ["выход", "стоп", "пока", "завершить"]):
+    if any(exit_word in text for exit_word in ["выход", "стоп", "пока", "завершить", "хватит", "отключись", "закройся"]):
         assistant.say("Останавливаюсь. До связи.")
         return False
 
-    if "время" in text:
+    if any(marker in text for marker in ("время", "который час", "сколько времени")):
         now = dt.datetime.now().strftime("%H:%M")
         assistant.say(f"Сейчас {now}.")
         return True
 
-    if "дата" in text or "число" in text:
+    if any(marker in text for marker in ("дата", "число", "какой сегодня день", "сегодняшний день")):
         today = dt.datetime.now().strftime("%d.%m.%Y")
         assistant.say(f"Сегодня {today}.")
         return True
 
-    if "открой ютуб" in text or "открой youtube" in text:
+    if any(
+        marker in text
+        for marker in (
+            "что ты умеешь",
+            "что умеешь",
+            "что ты можешь",
+            "что можешь",
+            "какие команды",
+            "твои команды",
+            "помощь",
+            "помоги",
+        )
+    ):
+        assistant.say(assistant_capabilities_summary())
+        return True
+
+    try:
+        from smart_lights_commands import handle_smart_light_command
+
+        light_response = handle_smart_light_command(text)
+    except Exception as exc:  # noqa: BLE001 - light control should not break the assistant loop.
+        light_response = f"Не удалось обработать команду света: {exc}"
+    if light_response:
+        assistant.say(light_response)
+        return True
+
+    open_words = ("открой", "запусти", "покажи", "перейди")
+
+    if any(word in text for word in open_words) and any(site in text for site in ("ютуб", "youtube")):
         webbrowser.open("https://www.youtube.com")
         assistant.say("Открываю YouTube.")
         return True
 
-    if "открой гугл" in text or "открой google" in text:
+    if any(word in text for word in open_words) and any(site in text for site in ("гугл", "google")):
         webbrowser.open("https://www.google.com")
         assistant.say("Открываю Google.")
         return True
 
-    if "открой браузер" in text:
+    if any(word in text for word in open_words) and "браузер" in text:
         webbrowser.open("https://www.google.com")
         assistant.say("Открываю браузер.")
         return True
 
-    if "открой блокнот" in text:
+    if any(word in text for word in open_words) and "блокнот" in text:
         if open_notepad():
             assistant.say("Открываю блокнот.")
         else:
@@ -1403,8 +1799,9 @@ def handle_command(command: str, assistant: VoiceAssistant) -> bool:
         assistant.say(file_response)
         return True
 
-    if text.startswith("найди "):
-        query = text.removeprefix("найди ").strip()
+    search_prefix = next((prefix for prefix in ("найди ", "поищи ", "загугли ", "найди в интернете ") if text.startswith(prefix)), "")
+    if search_prefix:
+        query = text.removeprefix(search_prefix).strip()
         if query:
             url = "https://www.google.com/search?q=" + query.replace(" ", "+")
             webbrowser.open(url)

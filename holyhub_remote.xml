@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <string name='relay_auth_token'>y0XfOrD5KvaC9O3hutKrSrop6yQbJhPF7vOpXtANBNo</string>
+    <string name='relay_control_token'>xgeDrL2Gv5Qbu8DUAg1yifdv3oXaExAa</string>
+    <string name='relay_current_user'>holymoly</string>
+    <boolean name='friday_voice_enabled' value='false' />
+</map>

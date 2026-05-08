@@ -1,6 +1,0 @@
-com.holyhub.remote:string/app_name = 0x7f040000
-com.holyhub.remote:mipmap/ic_launcher_round = 0x7f030001
-com.holyhub.remote:drawable/ic_launcher_foreground = 0x7f020000
-com.holyhub.remote:mipmap/ic_launcher = 0x7f030000
-com.holyhub.remote:style/AppTheme = 0x7f050000
-com.holyhub.remote:color/holy_bg = 0x7f010000

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security notes
+    url: https://github.com/holy-moly-l/project/blob/main/SECURITY.md
+    about: Read this before sharing logs, tokens, or local configuration.

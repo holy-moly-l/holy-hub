@@ -3,9 +3,10 @@
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $venvPath = Join-Path $projectRoot '.venv'
 $pythonExe = Join-Path $venvPath 'Scripts\python.exe'
-$pythonwExe = Join-Path $venvPath 'Scripts\pythonw.exe'
 $requirements = Join-Path $projectRoot 'requirements.txt'
 $depsStamp = Join-Path $venvPath '.deps_installed'
+$appElectronDir = Join-Path $projectRoot 'app_electron'
+$nodeModulesDir = Join-Path $appElectronDir 'node_modules'
 $modelRoot = Join-Path $projectRoot 'models'
 $modelDir = Join-Path $modelRoot 'vosk-model-small-ru-0.22'
 $modelZip = Join-Path $modelRoot 'vosk-model-small-ru-0.22.zip'
@@ -73,9 +74,19 @@ if (-not (Test-Path $modelDir)) {
     Remove-Item -Path $modelZip -Force
 }
 
-Write-Step 'Запускаю Holy Hub...'
-if (Test-Path $pythonwExe) {
-    Start-Process -FilePath $pythonwExe -ArgumentList 'gui.py' -WorkingDirectory $projectRoot | Out-Null
-} else {
-    & $pythonExe (Join-Path $projectRoot 'gui.py')
+if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue) -and -not (Get-Command npm -ErrorAction SilentlyContinue)) {
+    throw 'Node.js/npm не найден. Установите Node.js LTS вручную и запустите снова.'
 }
+
+if (-not (Test-Path $nodeModulesDir)) {
+    Write-Step 'Устанавливаю Electron/Web зависимости...'
+    Push-Location $appElectronDir
+    try {
+        npm install
+    } finally {
+        Pop-Location
+    }
+}
+
+Write-Step 'Запускаю Holy Hub Electron...'
+& $pythonExe (Join-Path $projectRoot 'run_electron.py')

@@ -1,0 +1,50 @@
+name: Electron UI
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "app_electron/**"
+      - ".github/workflows/electron-ui.yml"
+  pull_request:
+    paths:
+      - "app_electron/**"
+      - ".github/workflows/electron-ui.yml"
+
+jobs:
+  build-and-smoke:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app_electron/package-lock.json
+
+      - name: Install dependencies
+        working-directory: app_electron
+        run: npm ci
+
+      - name: Install Playwright browser
+        working-directory: app_electron
+        run: npx playwright install chromium
+
+      - name: Build Electron UI
+        working-directory: app_electron
+        run: npm run build
+
+      - name: Run smoke screenshots
+        working-directory: app_electron
+        run: npm run screenshot
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-ui-screenshots
+          path: app_electron/test-results/

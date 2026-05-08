@@ -1,0 +1,60 @@
+export const designTokens = {
+  colors: {
+    bg: 'var(--hh-bg)',
+    bgElevated: 'var(--hh-bg-elevated)',
+    panel: 'var(--hh-panel)',
+    panelSoft: 'var(--hh-panel-soft)',
+    panelHover: 'var(--hh-panel-hover)',
+    border: 'var(--hh-border)',
+    borderStrong: 'var(--hh-border-strong)',
+    text: 'var(--hh-text)',
+    textMuted: 'var(--hh-text-muted)',
+    textSubtle: 'var(--hh-text-subtle)',
+    coral: 'var(--hh-coral)',
+    coralHover: 'var(--hh-coral-hover)',
+    coralSoft: 'var(--hh-coral-soft)',
+    sand: 'var(--hh-sand)',
+    sandSoft: 'var(--hh-sand-soft)',
+  },
+  status: {
+    success: 'var(--hh-success)',
+    warning: 'var(--hh-warning)',
+    danger: 'var(--hh-danger)',
+    info: 'var(--hh-info)',
+  },
+  spacing: {
+    1: 'var(--hh-space-1)',
+    2: 'var(--hh-space-2)',
+    3: 'var(--hh-space-3)',
+    4: 'var(--hh-space-4)',
+    5: 'var(--hh-space-5)',
+    6: 'var(--hh-space-6)',
+    8: 'var(--hh-space-8)',
+  },
+  radii: {
+    xs: 'var(--hh-radius-xs)',
+    sm: 'var(--hh-radius-sm)',
+    md: 'var(--hh-radius-md)',
+    lg: 'var(--hh-radius-lg)',
+    xl: 'var(--hh-radius-xl)',
+  },
+  typography: {
+    fontSans: "'Geist Variable', Inter, ui-sans-serif, system-ui, sans-serif",
+    body: '14px',
+    small: '12px',
+    title: '20px',
+    display: '28px',
+  },
+  shadows: {
+    panel: 'var(--hh-shadow-panel)',
+    control: 'var(--hh-shadow-control)',
+  },
+  zIndex: {
+    base: 'var(--hh-z-base)',
+    topbar: 'var(--hh-z-topbar)',
+    popover: 'var(--hh-z-popover)',
+    modal: 'var(--hh-z-modal)',
+  },
+} as const
+
+export type DesignTokens = typeof designTokens

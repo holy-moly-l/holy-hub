@@ -21,6 +21,7 @@ class VpsMusicRelayClient:
         self.last_command_id = 0
         self.last_error = ""
         self.last_ok_at = 0.0
+        self.last_library_signature = ""
 
     def is_running(self) -> bool:
         return self.thread is not None and self.thread.is_alive() and not self.stop_event.is_set()
@@ -50,18 +51,40 @@ class VpsMusicRelayClient:
         pair_code = ""
         if getattr(self.controller, "mobile_music_server", None):
             pair_code = self.controller.mobile_music_server.pair_code
+        library = self.controller.mobile_music_library_snapshot()
+        library_signature = self.library_signature(library)
         payload = {
             "pair_code": pair_code,
-            "library": self.controller.mobile_music_library_snapshot(),
+            "library": library if library_signature != self.last_library_signature else None,
             "status": self.controller.mobile_music_status_snapshot(),
             "last_command_id": self.last_command_id,
         }
+        if library_signature != self.last_library_signature:
+            payload["library_full"] = True
+            self.last_library_signature = library_signature
         data = self.post("/api/hub/update", payload, authorized=True)
         for command in data.get("commands", []):
             if not isinstance(command, dict):
                 continue
             self.handle_command(command)
             self.last_command_id = max(self.last_command_id, int(command.get("id", 0) or 0))
+
+    def library_signature(self, library: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for track in library:
+            if not isinstance(track, dict):
+                continue
+            parts.append(
+                "|".join(
+                    (
+                        str(track.get("id", "")),
+                        str(track.get("title", "")),
+                        str(track.get("duration_ms", "")),
+                        "1" if track.get("favorite") else "0",
+                    )
+                )
+            )
+        return "\n".join(parts)
 
     def post(self, path: str, payload: dict[str, Any], authorized: bool = False) -> dict[str, Any]:
         headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": "Holy-Hub-PC"}
@@ -104,4 +127,20 @@ class VpsMusicRelayClient:
                 str(payload.get("action", "")),
                 float(payload.get("x", 0.5)),
                 float(payload.get("y", 0.5)),
+            )
+        elif action == "favorite":
+            self.controller.mobile_music_toggle_favorite(int(payload.get("index", -1)))
+        elif action == "friday":
+            self.controller.mobile_friday_command(str(payload.get("text", "")))
+        elif action == "sync_pc_to_server":
+            self.controller.mobile_music_sync_pc_to_server(
+                self.server_url,
+                self.secret,
+                str(payload.get("username", "")),
+            )
+        elif action == "sync_server_to_pc":
+            self.controller.mobile_music_sync_server_to_pc(
+                self.server_url,
+                self.secret,
+                str(payload.get("username", "")),
             )
